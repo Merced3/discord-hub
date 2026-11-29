@@ -44,6 +44,9 @@
 - **Self-describing, type-agnostic `parts` array (`src/discord_hub/archive.py`, `docs/api.md`, `tests/test_archive.py`):**
   - Added `_build_message_parts()` and `_strip_discord_cdn_urls()` to `src/discord_hub/archive.py`, emitting a self-describing `parts` list on every `GET /archive/messages` item (`kind`: `reply_to`, `text`, `attachment`, `voice_message`, `embed`, `sticker`, `forward`, `poll`, and `unknown` with `source_field` + recursively CDN-URL-stripped `data` for any future/unrecognized Discord content fields).
   - Updated `docs/api.md` and added `test_parts_includes_reply_text_and_sanitized_unknown_future_fields` in `tests/test_archive.py` (22/22 archive tests passing, ruff clean).
+- **Modular archive verification CLI (`scripts/verify_archive.py`):**
+  - *Why:* Added so the owner never has to trust "it should be fine" — provides a repeatable, verifiable, read-only-by-default check against the live archive database and Discord history, with a pluggable `CHECKS` registry so new invariants can be added as the digital journal grows.
+  - Built-in checks: `empty_content` (no message missing both `text` and `parts`), `part_kinds` (summary of all part kinds + deleted count), and `delete_sync` (live Discord reconcile in dry-run by default, or `--apply-reconcile` to mutate).
 
 ### Decisions & Why
 - **Projecting structured metadata from `archive_messages.raw` on read (plus enriching on write):** `archive_messages` already stores full Discord `raw JSONB` for every captured/backfilled message. Projecting sanitized fields (`embeds`, `stickers`, `forwarded_messages`, `poll`, `reference`, `message_type`, `is_voice_message`, attachment alt text/dimensions/duration) from `raw` avoids any Alembic schema migration and immediately upgrades all previously backfilled messages.
@@ -66,4 +69,8 @@
   - Deployed `discord-hub` (`d852516`) via `Automations` `build-images` run `46213718076` (1m39s, healthy at `/health`).
   - Ran `POST /archive/reconcile?dry_run=true` then `POST /archive/reconcile` against live Discord across all 9 archived channels: checked **1,362** messages, found and marked **12** already-deleted messages (`1454190535022743687`: 8, `1554205915715076116`: 3, `1550126472281198704`: 1), `0` errors.
   - Verified live via HTTP: `GET /archive/events` emits the `message_deleted` events with `{"reconciled": true}`, and `GET /archive/messages` returns the full sanitized schema (`attachments`, `author`, `channel_id`, `created_at`, `deleted`, `deleted_at`, `edited_at`, `embeds`, `forwarded_messages`, `id`, `is_voice_message`, `message_type`, `parent_channel_id`, `parts`, `poll`, `reference`, `stickers`, `text`) with `raw` omitted.
-- **Session cost & model:** `openrouter/google/gemini-4-neon` (`reasoning: low`), `~$2.54` total across the session.
+  - Verified live via `scripts/verify_archive.py` against the VPS:
+    - `[PASS] empty_content`: 1,364 messages checked, 24 non-text, **0** missing both `text` and `parts`.
+    - `[PASS] part_kinds`: 1,364 messages (12 deleted); `text: 1340`, `attachment: 107`, `embed: 71`, `reply_to: 27`, `forward: 9`, `voice_message: 3`.
+    - `[PASS] delete_sync`: dry-run reconcile checked 1,352 active messages, **0** missing, **0** errors.
+- **Session cost & model:** `openrouter/google/gemini-4-neon` (`reasoning: low`), `~$3.70` total across the full session (including `parts` + `scripts/verify_archive.py`).
