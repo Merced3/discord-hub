@@ -53,6 +53,9 @@
 ### Discoveries / Open Questions
 - `bot.py` previously had `on_raw_message_delete` but no `on_raw_bulk_message_delete` or `MESSAGE_DELETE_BULK` raw parser hook, and no reconciliation path for messages deleted while offline or prior to capture.
 - `PostgresArchiveStore.messages()` previously filtered only `channel_id = ANY(%s)` without `OR parent_channel_id = ANY(%s)`, unlike `events()` which used `scope_channel_id`.
+- **Architectural note — self-describing, type-agnostic message parts (future-proofing):**
+  - *Current state:* Storage is already future-proof because `archive_messages.raw` stores the full Discord JSONB losslessly. The read projection (`GET /archive/messages`) is composable (a single message can carry `text` + `attachments` + `embeds` + `stickers` + `forwarded_messages` + `poll` simultaneously), **but** it still enumerates a fixed set of Discord-shaped top-level keys. If Discord introduces a new content block in the future, both `_extract_message_metadata()` and downstream consumers would need new `if`-branches.
+  - *Target direction:* Evolve the archive read contract toward a **self-describing, agnostic `parts` (or `blocks`) list** where each message declares the heterogeneous contexts it contains (`[{"kind": "text", ...}, {"kind": "attachment", ...}, {"kind": "embed", ...}, {"kind": "<unknown_future_kind>", ...}]`). That way: (1) mixed/multi-modal messages are first-class by default, (2) consumers iterate over `parts` instead of hardcoding Discord-specific `if/elif` trees, and (3) any unknown future Discord payload can be surfaced generically (after stripping CDN URLs/transport internals) without waiting for a schema or consumer rewrite.
 
 ### Verification
 - Offline tests: `.venv/Scripts/python -m pytest -q` → **177 passed, 9 skipped** (including 3 new tests in `tests/test_archive.py` covering bulk delete capture, idempotent operator-only reconciliation + dry-run, and full message-type fidelity).
