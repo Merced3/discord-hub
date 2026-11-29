@@ -41,7 +41,9 @@
   - `_public_message()` / `_extract_message_metadata()` / `_enrich_attachments()` in `src/discord_hub/archive.py` project `message_type`, `is_voice_message`, `embeds`, `stickers`, `forwarded_messages`, `poll`, `reference`, and enriched `attachments` from stored `raw` JSONB (so existing archived rows benefit immediately with zero schema migration).
   - `HubBot._message_raw_fallback()` ensures live captures without a gateway raw entry still populate structured metadata.
   - Unified `deleted` (bool) and `deleted_at` (timestamp | None) across both `MemoryArchiveStore` and `PostgresArchiveStore`, and aligned `messages()` with `events()` so querying a forum/parent channel includes its thread/post messages via `parent_channel_id`.
-- Updated `docs/api.md` and `docs/roadmap.md`.
+- **Self-describing, type-agnostic `parts` array (`src/discord_hub/archive.py`, `docs/api.md`, `tests/test_archive.py`):**
+  - Added `_build_message_parts()` and `_strip_discord_cdn_urls()` to `src/discord_hub/archive.py`, emitting a self-describing `parts` list on every `GET /archive/messages` item (`kind`: `reply_to`, `text`, `attachment`, `voice_message`, `embed`, `sticker`, `forward`, `poll`, and `unknown` with `source_field` + recursively CDN-URL-stripped `data` for any future/unrecognized Discord content fields).
+  - Updated `docs/api.md` and added `test_parts_includes_reply_text_and_sanitized_unknown_future_fields` in `tests/test_archive.py` (22/22 archive tests passing, ruff clean).
 
 ### Decisions & Why
 - **Projecting structured metadata from `archive_messages.raw` on read (plus enriching on write):** `archive_messages` already stores full Discord `raw JSONB` for every captured/backfilled message. Projecting sanitized fields (`embeds`, `stickers`, `forwarded_messages`, `poll`, `reference`, `message_type`, `is_voice_message`, attachment alt text/dimensions/duration) from `raw` avoids any Alembic schema migration and immediately upgrades all previously backfilled messages.

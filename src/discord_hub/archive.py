@@ -65,6 +65,115 @@ _DISCORD_MESSAGE_TYPES: dict[int, str] = {
 
 _IS_VOICE_MESSAGE_FLAG = 1 << 13
 
+# Standard Discord message envelope / transport keys that are either already
+# projected onto dedicated fields or are transport-only metadata (not content).
+_KNOWN_DISCORD_ENVELOPE_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "channel_id",
+        "guild_id",
+        "author",
+        "member",
+        "content",
+        "timestamp",
+        "edited_timestamp",
+        "tts",
+        "mention_everyone",
+        "mentions",
+        "mention_roles",
+        "mention_channels",
+        "attachments",
+        "embeds",
+        "reactions",
+        "nonce",
+        "pinned",
+        "webhook_id",
+        "type",
+        "flags",
+        "message_reference",
+        "referenced_message",
+        "message_snapshots",
+        "sticker_items",
+        "stickers",
+        "poll",
+        "position",
+        "thread",
+        "channel_type",
+        "application_id",
+        "interaction",
+        "interaction_metadata",
+    }
+)
+
+_CDN_HOSTS = ("cdn.discordapp.com", "media.discordapp.net")
+_STRIPPED_URL_KEYS = frozenset({"proxy_url", "proxy_icon_url", "icon_url"})
+
+
+def _strip_discord_cdn_urls(value: Any) -> Any:
+    """Recursively remove Discord CDN URLs and proxy URL keys from unknown payloads."""
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            if k in _STRIPPED_URL_KEYS:
+                continue
+            if isinstance(v, str) and any(host in v for host in _CDN_HOSTS):
+                continue
+            sub = _strip_discord_cdn_urls(v)
+            if sub is not None:
+                cleaned[k] = sub
+        return cleaned
+    if isinstance(value, list):
+        items = [_strip_discord_cdn_urls(v) for v in value]
+        return [v for v in items if v is not None]
+    if isinstance(value, str) and any(host in value for host in _CDN_HOSTS):
+        return None
+    return value
+
+
+def _build_message_parts(
+    *,
+    text: str,
+    attachments: list[dict[str, Any]],
+    metadata: dict[str, Any],
+    raw: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Build a self-describing, type-agnostic list of content parts for a message."""
+    parts: list[dict[str, Any]] = []
+    ref = metadata.get("reference")
+    if isinstance(ref, dict) and ref.get("type") == "reply":
+        parts.append(
+            {
+                "kind": "reply_to",
+                "message_id": ref.get("message_id"),
+                "channel_id": ref.get("channel_id"),
+            }
+        )
+    if text:
+        parts.append({"kind": "text", "text": text})
+    for att in attachments:
+        kind = "voice_message" if att.get("is_voice_message") else "attachment"
+        parts.append({"kind": kind, **att})
+    for embed in metadata.get("embeds") or []:
+        parts.append({"kind": "embed", **embed})
+    for sticker in metadata.get("stickers") or []:
+        parts.append({"kind": "sticker", **sticker})
+    for fwd in metadata.get("forwarded_messages") or []:
+        parts.append({"kind": "forward", **fwd})
+    if metadata.get("poll"):
+        parts.append({"kind": "poll", **metadata["poll"]})
+    if isinstance(raw, dict):
+        for key in sorted(raw.keys()):
+            if key in _KNOWN_DISCORD_ENVELOPE_KEYS:
+                continue
+            val = raw[key]
+            if val is None or val == [] or val == {} or val == "":
+                continue
+            sanitized = _strip_discord_cdn_urls(val)
+            if sanitized is None or sanitized == [] or sanitized == {}:
+                continue
+            parts.append({"kind": "unknown", "source_field": key, "data": sanitized})
+    return parts
+
 
 def _message_type_name(raw_type: Any) -> str:
     if isinstance(raw_type, str) and raw_type:
@@ -396,8 +505,16 @@ def _public_message(message: dict[str, Any]) -> dict[str, Any]:
     raw = message.get("raw")
     public = {k: _json(v) for k, v in message.items() if k not in {"raw", "private"}}
     public["deleted"] = bool(message.get("deleted") or message.get("deleted_at") is not None)
-    public["attachments"] = _enrich_attachments(public.get("attachments") or [], raw)
-    public.update(_extract_message_metadata(raw))
+    enriched_attachments = _enrich_attachments(public.get("attachments") or [], raw)
+    public["attachments"] = enriched_attachments
+    metadata = _extract_message_metadata(raw)
+    public.update(metadata)
+    public["parts"] = _build_message_parts(
+        text=public.get("text") or "",
+        attachments=enriched_attachments,
+        metadata=metadata,
+        raw=raw,
+    )
     return public
 
 

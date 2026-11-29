@@ -665,12 +665,16 @@ read only the caller's explicitly granted channels. `limit` is 1–100 and
 next_before}`; continue while `next_before` is non-null. Records include source
 IDs/provenance, author, raw `text` (never mutated for non-text messages), UTC
 timestamps, deletion state (`deleted` boolean and `deleted_at` timestamp or
-`null`), enriched `attachments` metadata (including `description`/alt text,
-dimensions, `duration_secs`, `is_voice_message` when present), and structured
-message-type metadata (`message_type`, `is_voice_message`, `embeds`, `stickers`,
-`forwarded_messages`, `poll`, `reference`), never raw transport payloads or
-Discord CDN URLs. When `channel_id` names a forum or parent channel, messages
-in its threads/posts are included via `parent_channel_id`.
+`null`), enriched `attachments` metadata (including `description`/alt text, dimensions, `duration_secs`,
+`is_voice_message` when present), structured message-type metadata
+(`message_type`, `is_voice_message`, `embeds`, `stickers`,
+`forwarded_messages`, `poll`, `reference`), and a self-describing,
+type-agnostic `parts` array (`kind`: `reply_to`, `text`, `attachment`,
+`voice_message`, `embed`, `sticker`, `forward`, `poll`, or `unknown` with
+`source_field` and CDN-URL-stripped `data` for future Discord payloads), never
+raw transport payloads or Discord CDN URLs. When `channel_id` names a forum or
+parent channel, messages in its threads/posts are included via
+`parent_channel_id`.
 
 ### `GET /archive/events?channel_id=123&limit=100&before=456`
 

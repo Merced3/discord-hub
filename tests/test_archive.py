@@ -655,6 +655,56 @@ class ArchiveApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(msg["forwarded_messages"][0]["text"], "forwarded note")
         self.assertNotIn("url", msg["forwarded_messages"][0]["attachments"][0])
         self.assertEqual(msg["poll"]["question"], "Ship today?")
+        # Self-describing parts list
+        part_kinds = [p["kind"] for p in msg["parts"]]
+        self.assertEqual(
+            part_kinds,
+            ["voice_message", "embed", "sticker", "forward", "poll"],
+        )
+
+    async def test_parts_includes_reply_text_and_sanitized_unknown_future_fields(self):
+        await self.store.upsert_message(
+            message_id=71,
+            channel_id=10,
+            parent_channel_id=None,
+            author={"id": "7", "name": "owner", "bot": False},
+            content="replying with future payload",
+            created_at=NOW,
+            edited_at=None,
+            raw={
+                "type": 19,
+                "message_reference": {"type": 0, "message_id": "50", "channel_id": "10"},
+                "future_canvas": {
+                    "title": "Diagram",
+                    "asset_url": "https://cdn.discordapp.com/canvas/123.png",
+                    "proxy_url": "https://media.discordapp.net/canvas/123.png",
+                    "nested": [{"label": "node-1"}],
+                },
+                "empty_future": [],
+            },
+        )
+        response = await self.client.get(
+            "/archive/messages?channel_id=10", headers={"Authorization": "Bearer token"}
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        msg = next(m for m in response.json()["items"] if m["id"] == "71")
+        self.assertEqual(
+            [p["kind"] for p in msg["parts"]],
+            ["reply_to", "text", "unknown"],
+        )
+        self.assertEqual(
+            msg["parts"][0],
+            {"kind": "reply_to", "message_id": "50", "channel_id": "10"},
+        )
+        self.assertEqual(msg["parts"][1], {"kind": "text", "text": "replying with future payload"})
+        self.assertEqual(
+            msg["parts"][2],
+            {
+                "kind": "unknown",
+                "source_field": "future_canvas",
+                "data": {"title": "Diagram", "nested": [{"label": "node-1"}]},
+            },
+        )
 
 
 if __name__ == "__main__":
