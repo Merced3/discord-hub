@@ -1,7 +1,7 @@
 # Session: Global Archive Delete Capture, Discord Reconciliation & Full Message-Type Fidelity
 
 **Date:** 2026-11-28  
-**Status:** `in-progress`
+**Status:** `done`
 
 ## Original Prompt (DO NOT EDIT — preserved for auditability)
 
@@ -57,4 +57,7 @@
 ### Verification
 - Offline tests: `.venv/Scripts/python -m pytest -q` → **177 passed, 9 skipped** (including 3 new tests in `tests/test_archive.py` covering bulk delete capture, idempotent operator-only reconciliation + dry-run, and full message-type fidelity).
 - Lint: `.venv/Scripts/ruff check src tests` → **All checks passed!**
-- Live deploy & reconcile: pending.
+- Live deploy & reconcile:
+  - Deployed `discord-hub` (`d852516`) via `Automations` `build-images` run `46213718076` (1m39s, healthy at `/health`).
+  - Ran `POST /archive/reconcile?dry_run=true` then `POST /archive/reconcile` against live Discord across all 9 archived channels: checked **1,362** messages, found and marked **12** already-deleted messages (`1454190535022743687`: 8, `1554205915715076116`: 3, `1550126472281198704`: 1), `0` errors.
+  - Verified live via HTTP: `GET /archive/events` emits the `message_deleted` events with `{"reconciled": true}`, and `GET /archive/messages` returns the full sanitized schema (`attachments`, `author`, `channel_id`, `created_at`, `deleted`, `deleted_at`, `edited_at`, `embeds`, `forwarded_messages`, `id`, `is_voice_message`, `message_type`, `parent_channel_id`, `poll`, `reference`, `stickers`, `text`) with `raw` omitted.
