@@ -663,13 +663,23 @@ Newest-first current message projections. `channel_id` is optional; without it,
 read only the caller's explicitly granted channels. `limit` is 1–100 and
 `before` is an exclusive Discord message ID. The response is `{items,
 next_before}`; continue while `next_before` is non-null. Records include source
-IDs/provenance, author, text, UTC timestamps, deletion state, and attachment
-metadata, never raw transport payloads or Discord CDN URLs.
+IDs/provenance, author, raw `text` (never mutated for non-text messages), UTC
+timestamps, deletion state (`deleted` boolean and `deleted_at` timestamp or
+`null`), enriched `attachments` metadata (including `description`/alt text,
+dimensions, `duration_secs`, `is_voice_message` when present), and structured
+message-type metadata (`message_type`, `is_voice_message`, `embeds`, `stickers`,
+`forwarded_messages`, `poll`, `reference`), never raw transport payloads or
+Discord CDN URLs. When `channel_id` names a forum or parent channel, messages
+in its threads/posts are included via `parent_channel_id`.
 
 ### `GET /archive/events?channel_id=123&limit=100&before=456`
 
 Append-only `message_created`, `message_edited`, `message_deleted`,
 `reaction_added`/`reaction_removed` (🔄 🔒 ⭐), and thread lifecycle events.
+Both raw single deletes (`MESSAGE_DELETE`) and raw bulk deletes
+(`MESSAGE_DELETE_BULK`, with `payload.bulk = true`) emit `message_deleted`
+events deduped per `message_id`, as does archive reconciliation
+(`payload.reconciled = true`).
 Edits retain every before/after pair. `before` here is an exclusive archive
 event ID, not a Discord message ID. The response is `{items, next_before}`.
 Raw gateway/REST payloads remain internal.
@@ -695,6 +705,17 @@ enumerates active plus bounded archived posts and checkpoints each thread.
 Backfill preserves REST raw payloads and current marker reactions. Discord
 cannot provide historical edits/deletions that predate capture, so backfilled
 edits use `before_text: null`; no prior content is invented.
+
+### `POST /archive/reconcile` and `POST /archive/reconcile/{channel_id}?dry_run=false`
+
+Operator only. Safe, idempotent reconciliation of archived non-deleted messages
+against live Discord history across all allowlisted channels (or a single
+channel and its threads/forum posts). Any archived message no longer present in
+Discord is marked deleted (`deleted_at` set) and emits a deduped
+`message_deleted` event (`payload: {"reconciled": true}`) on `/archive/events`
+so downstream consumers converge on their next sync. Transient Discord errors
+(e.g. `403`) skip the affected target without falsely marking messages deleted.
+Pass `dry_run=true` to inspect missing message IDs without mutating state.
 
 ## Versioning rule
 

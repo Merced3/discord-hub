@@ -149,6 +149,14 @@ next hub task.
   in LAB (post/edit/reaction/lock/delete + attachment round-trip); real-channel
   backfills reconciled 5/5 quotes and 932/932 timeline messages. All nine
   personal/Judgment channels/forums are enabled; LAB is excluded after cleanup.
+- [x] **Archive delete capture, Discord reconciliation & full message-type fidelity**
+  (`docs/session-prompts/archive-deletes-reconcile-and-message-types.md`) —
+  raw single + bulk delete capture (`MESSAGE_DELETE` + `MESSAGE_DELETE_BULK`),
+  operator-only idempotent `POST /archive/reconcile` / `POST /archive/reconcile/{channel_id}`
+  against live Discord history, and sanitized structured message-type metadata
+  (`message_type`, `is_voice_message`, `embeds`, `stickers`, `forwarded_messages`,
+  `poll`, `reference`, enriched `attachments`) in `GET /archive/messages` without
+  mutating raw `text`.
 
 ## Backlog (full picture, with expectations)
 

@@ -221,6 +221,39 @@ def create_api(bot: HubBot, started_at: float) -> FastAPI:
         except discord.HTTPException as exc:
             raise HTTPException(status_code=502, detail="Discord backfill failed") from exc
 
+    @app.post("/archive/reconcile")
+    async def archive_reconcile_all(
+        request: Request,
+        dry_run: bool = Query(default=False),
+    ) -> dict:
+        if not _principal(request).operator:
+            raise HTTPException(status_code=403, detail="reconcile requires the operator token")
+        _archive_access(request)
+        try:
+            return await bot.reconcile_archive(None, dry_run=dry_run)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except discord.HTTPException as exc:
+            raise HTTPException(status_code=502, detail="Discord reconcile failed") from exc
+
+    @app.post("/archive/reconcile/{channel_id}")
+    async def archive_reconcile_channel(
+        channel_id: int,
+        request: Request,
+        dry_run: bool = Query(default=False),
+    ) -> dict:
+        if not _principal(request).operator:
+            raise HTTPException(status_code=403, detail="reconcile requires the operator token")
+        _archive_access(request, channel_id)
+        try:
+            return await bot.reconcile_archive(channel_id, dry_run=dry_run)
+        except (LookupError, discord.NotFound) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (PermissionError, discord.Forbidden) as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except discord.HTTPException as exc:
+            raise HTTPException(status_code=502, detail="Discord reconcile failed") from exc
+
     @app.post("/messages", status_code=201)
     async def send_message(body: SendMessageRequest, request: Request) -> dict:
         await _authorize_channel(request, body.channel_id)

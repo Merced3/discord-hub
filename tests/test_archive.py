@@ -443,6 +443,219 @@ class ArchiveApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.bot.backfill_archive.assert_awaited_once_with(10, max_messages=100)
 
+    async def test_reconcile_operator_only_and_idempotent(self):
+        await self.store.upsert_message(
+            message_id=51,
+            channel_id=10,
+            parent_channel_id=None,
+            author={"id": "7"},
+            content="deleted upstream",
+            created_at=NOW,
+            edited_at=None,
+            raw={},
+        )
+        # Only message 50 still exists in Discord; 51 was deleted.
+        self.bot.http.logs_from = AsyncMock(return_value=[{"id": "50"}])
+
+        # Non-operator is rejected
+        denied = await self.client.post(
+            "/archive/reconcile/10", headers={"Authorization": "Bearer token"}
+        )
+        self.assertEqual(denied.status_code, 403)
+
+        # Dry run reports missing without mutating
+        dry = await self.client.post(
+            "/archive/reconcile/10?dry_run=true", headers={"Authorization": "Bearer operator"}
+        )
+        self.assertEqual(dry.status_code, 200, dry.text)
+        self.assertEqual(dry.json()["total_missing"], 1)
+        self.assertEqual(dry.json()["total_marked_deleted"], 0)
+        self.assertEqual(dry.json()["channels"][0]["deleted_message_ids"], ["51"])
+
+        # Real run marks 51 deleted and emits message_deleted event
+        real = await self.client.post(
+            "/archive/reconcile", headers={"Authorization": "Bearer operator"}
+        )
+        self.assertEqual(real.status_code, 200, real.text)
+        self.assertEqual(real.json()["total_missing"], 1)
+        self.assertEqual(real.json()["total_marked_deleted"], 1)
+
+        msgs = (
+            await self.client.get(
+                "/archive/messages?channel_id=10", headers={"Authorization": "Bearer token"}
+            )
+        ).json()["items"]
+        by_id = {m["id"]: m for m in msgs}
+        self.assertTrue(by_id["51"]["deleted"])
+        self.assertIsNotNone(by_id["51"]["deleted_at"])
+        self.assertFalse(by_id["50"]["deleted"])
+        self.assertIsNone(by_id["50"]["deleted_at"])
+
+        events = (
+            await self.client.get(
+                "/archive/events?channel_id=10", headers={"Authorization": "Bearer token"}
+            )
+        ).json()["items"]
+        del_events = [e for e in events if e["event_type"] == "message_deleted"]
+        self.assertEqual(len(del_events), 1)
+        self.assertEqual(del_events[0]["message_id"], "51")
+        self.assertEqual(del_events[0]["payload"], {"reconciled": True})
+
+        # Second run is idempotent
+        second = await self.client.post(
+            "/archive/reconcile/10", headers={"Authorization": "Bearer operator"}
+        )
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.json()["total_missing"], 0)
+        self.assertEqual(second.json()["total_marked_deleted"], 0)
+
+    async def test_raw_bulk_delete_marks_deleted_and_emits_events(self):
+        await self.store.upsert_message(
+            message_id=60,
+            channel_id=10,
+            parent_channel_id=None,
+            author={"id": "7"},
+            content="bulk 1",
+            created_at=NOW,
+            edited_at=None,
+            raw={},
+        )
+        await self.store.upsert_message(
+            message_id=61,
+            channel_id=10,
+            parent_channel_id=None,
+            author={"id": "7"},
+            content="bulk 2",
+            created_at=NOW,
+            edited_at=None,
+            raw={},
+        )
+        self.bot._retain_archive_raw(
+            {"t": "MESSAGE_DELETE_BULK", "d": {"channel_id": "10", "ids": ["60", "61"]}}
+        )
+        bulk_event = SimpleNamespace(guild_id=1, channel_id=10, message_ids={60, 61})
+        await self.bot.on_raw_bulk_message_delete(bulk_event)
+
+        msgs = (
+            await self.client.get(
+                "/archive/messages?channel_id=10", headers={"Authorization": "Bearer token"}
+            )
+        ).json()["items"]
+        by_id = {m["id"]: m for m in msgs}
+        self.assertTrue(by_id["60"]["deleted"])
+        self.assertTrue(by_id["61"]["deleted"])
+
+        events = (
+            await self.client.get(
+                "/archive/events?channel_id=10", headers={"Authorization": "Bearer token"}
+            )
+        ).json()["items"]
+        del_ids = sorted(e["message_id"] for e in events if e["event_type"] == "message_deleted")
+        self.assertEqual(del_ids, ["60", "61"])
+
+    async def test_message_type_fidelity_without_mutating_text(self):
+        # Image-only + voice + embed + sticker + forward + poll
+        await self.store.upsert_message(
+            message_id=70,
+            channel_id=10,
+            parent_channel_id=None,
+            author={"id": "7", "name": "owner", "bot": False},
+            content="",
+            created_at=NOW,
+            edited_at=None,
+            attachments=[
+                {
+                    "id": "901",
+                    "filename": "photo.png",
+                    "size": 1234,
+                    "content_type": "image/png",
+                    "sha256": "abc",
+                    "object_key": "archive/messages/70/901-abc",
+                }
+            ],
+            raw={
+                "type": 0,
+                "flags": 1 << 13,
+                "attachments": [
+                    {
+                        "id": "901",
+                        "filename": "photo.png",
+                        "url": "https://cdn.discordapp.com/attachments/10/901/photo.png",
+                        "description": "whiteboard sketch",
+                        "width": 800,
+                        "height": 600,
+                        "duration_secs": 4.2,
+                        "waveform": "AAAA",
+                    }
+                ],
+                "embeds": [
+                    {
+                        "type": "rich",
+                        "title": "Link Title",
+                        "description": "Summary",
+                        "url": "https://example.com",
+                        "image": {"url": "https://cdn.discordapp.com/img.png"},
+                    }
+                ],
+                "sticker_items": [{"id": "555", "name": "wave", "format_type": 1}],
+                "message_reference": {"type": 1, "message_id": "44", "channel_id": "10"},
+                "message_snapshots": [
+                    {
+                        "message": {
+                            "type": 0,
+                            "content": "forwarded note",
+                            "timestamp": "2026-11-28T00:00:00+00:00",
+                            "attachments": [
+                                {
+                                    "id": "902",
+                                    "filename": "clip.ogg",
+                                    "content_type": "audio/ogg",
+                                    "size": 500,
+                                    "duration_secs": 2.5,
+                                    "url": "https://cdn.discordapp.com/clip.ogg",
+                                }
+                            ],
+                            "embeds": [],
+                            "sticker_items": [],
+                        }
+                    }
+                ],
+                "poll": {
+                    "question": {"text": "Ship today?"},
+                    "answers": [{"answer_id": 1, "poll_media": {"text": "Yes"}}],
+                    "allow_multiselect": False,
+                },
+            },
+        )
+        response = await self.client.get(
+            "/archive/messages?channel_id=10", headers={"Authorization": "Bearer token"}
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        msg = next(m for m in response.json()["items"] if m["id"] == "70")
+        # Raw text is never mutated
+        self.assertEqual(msg["text"], "")
+        self.assertNotIn("raw", msg)
+        self.assertEqual(msg["message_type"], "default")
+        self.assertTrue(msg["is_voice_message"])
+        # Attachment enriched from raw without leaking Discord CDN URL
+        att = msg["attachments"][0]
+        self.assertEqual(att["description"], "whiteboard sketch")
+        self.assertEqual(att["width"], 800)
+        self.assertEqual(att["duration_secs"], 4.2)
+        self.assertTrue(att["is_voice_message"])
+        self.assertNotIn("url", att)
+        # Embeds, stickers, forwards, poll, reference
+        self.assertEqual(msg["embeds"][0]["title"], "Link Title")
+        self.assertTrue(msg["embeds"][0]["has_image"])
+        self.assertNotIn("image", msg["embeds"][0])
+        self.assertEqual(msg["stickers"], [{"id": "555", "name": "wave", "format_type": 1}])
+        self.assertEqual(
+            msg["reference"], {"type": "forward", "message_id": "44", "channel_id": "10"}
+        )
+        self.assertEqual(msg["forwarded_messages"][0]["text"], "forwarded note")
+        self.assertNotIn("url", msg["forwarded_messages"][0]["attachments"][0])
+        self.assertEqual(msg["poll"]["question"], "Ship today?")
+
 
 if __name__ == "__main__":
     unittest.main()

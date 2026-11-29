@@ -26,7 +26,7 @@ class ArchiveAttachmentStore:
     async def save(self, attachment: Any, *, message_id: int, data: bytes) -> dict[str, Any]:
         digest = hashlib.sha256(data).hexdigest()
         key = f"archive/messages/{message_id}/{attachment.id}-{digest}"
-        metadata = {
+        metadata: dict[str, Any] = {
             "id": str(attachment.id),
             "filename": attachment.filename,
             "size": len(data),
@@ -34,6 +34,13 @@ class ArchiveAttachmentStore:
             "sha256": digest,
             "object_key": key,
         }
+        for attr in ("description", "width", "height", "duration", "title"):
+            val = getattr(attachment, attr, None)
+            if val is not None:
+                key_name = "duration_secs" if attr == "duration" else attr
+                metadata[key_name] = val
+        if getattr(attachment, "waveform", None) is not None or "duration_secs" in metadata:
+            metadata["is_voice_message"] = True
         await asyncio.to_thread(
             self.client.put_object,
             Bucket=self.bucket,

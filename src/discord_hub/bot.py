@@ -327,6 +327,7 @@ class HubBot(discord.Client):
             "MESSAGE_CREATE",
             "MESSAGE_UPDATE",
             "MESSAGE_DELETE",
+            "MESSAGE_DELETE_BULK",
             "MESSAGE_REACTION_ADD",
             "MESSAGE_REACTION_REMOVE",
             "THREAD_CREATE",
@@ -368,6 +369,12 @@ class HubBot(discord.Client):
             "THREAD_UPDATE": ("thread-update", data.get("id")),
             "THREAD_DELETE": ("thread-delete", data.get("id")),
         }
+        if kind == "MESSAGE_DELETE_BULK" and self.archive is not None:
+            for mid in data.get("ids") or ():
+                self._archive_raw[("delete", str(mid))] = data
+                if len(self._archive_raw) > 2048:
+                    self._archive_raw.pop(next(iter(self._archive_raw)))
+            return
         if kind in keys and self.archive is not None:
             self._archive_raw[keys[kind]] = data
             # A missed/failed handler must not grow this cache indefinitely.
@@ -449,6 +456,73 @@ class HubBot(discord.Client):
             saved.append(await objects.save(attachment, message_id=message.id, data=data))
         return saved
 
+    @staticmethod
+    def _message_raw_fallback(message: discord.Message) -> dict[str, Any]:
+        """Build a minimal raw-equivalent dict from a discord.Message when gateway raw is absent."""
+        out: dict[str, Any] = {}
+        msg_type = getattr(message, "type", None)
+        if msg_type is not None:
+            out["type"] = getattr(msg_type, "value", msg_type)
+        flags = getattr(message, "flags", None)
+        if flags is not None:
+            out["flags"] = getattr(flags, "value", flags)
+        embeds = getattr(message, "embeds", None) or []
+        if embeds:
+            out["embeds"] = [e.to_dict() if hasattr(e, "to_dict") else e for e in embeds]
+        stickers = getattr(message, "stickers", None) or []
+        if stickers:
+            out["sticker_items"] = [
+                {
+                    "id": str(s.id),
+                    "name": s.name,
+                    "format_type": getattr(getattr(s, "format", None), "value", None),
+                }
+                for s in stickers
+            ]
+        snapshots = getattr(message, "message_snapshots", None) or []
+        if snapshots:
+            out["message_snapshots"] = [
+                {
+                    "message": {
+                        "content": getattr(snap, "content", ""),
+                        "timestamp": getattr(snap, "created_at", None),
+                        "type": getattr(getattr(snap, "type", None), "value", None),
+                        "flags": getattr(getattr(snap, "flags", None), "value", 0),
+                        "attachments": [
+                            {
+                                "id": str(a.id),
+                                "filename": a.filename,
+                                "content_type": getattr(a, "content_type", None),
+                                "size": getattr(a, "size", None),
+                                "description": getattr(a, "description", None),
+                                "width": getattr(a, "width", None),
+                                "height": getattr(a, "height", None),
+                                "duration_secs": getattr(a, "duration", None),
+                            }
+                            for a in (getattr(snap, "attachments", None) or [])
+                        ],
+                        "embeds": [
+                            e.to_dict() if hasattr(e, "to_dict") else e
+                            for e in (getattr(snap, "embeds", None) or [])
+                        ],
+                        "sticker_items": [
+                            {"id": str(s.id), "name": s.name}
+                            for s in (getattr(snap, "stickers", None) or [])
+                        ],
+                    }
+                }
+                for snap in snapshots
+            ]
+        ref = getattr(message, "reference", None)
+        if ref is not None:
+            ref_type = getattr(getattr(ref, "type", None), "value", 0)
+            out["message_reference"] = {
+                "type": ref_type,
+                "message_id": str(ref.message_id) if getattr(ref, "message_id", None) else None,
+                "channel_id": str(ref.channel_id) if getattr(ref, "channel_id", None) else None,
+            }
+        return out
+
     async def _capture_message(
         self,
         message: discord.Message,
@@ -462,6 +536,8 @@ class HubBot(discord.Client):
         if scope_channel_id is None:
             return
         raw = raw if raw is not None else self._archive_raw.pop(("message", str(message.id)), {})
+        if not raw:
+            raw = self._message_raw_fallback(message)
         try:
             attachments = await self.archive_attachments(message)
             await self.archive.upsert_message(
@@ -589,6 +665,114 @@ class HubBot(discord.Client):
             "next_before": str(before) if before else None,
         }
 
+    async def reconcile_archive(
+        self, channel_id: int | None = None, *, dry_run: bool = False
+    ) -> dict[str, Any]:
+        """Compare archived non-deleted messages against live Discord history.
+
+        Marks any message no longer present in Discord as deleted and emits a
+        deduped ``message_deleted`` event so downstream consumers converge.
+        """
+        if self.archive is None:
+            raise LookupError("archive is not configured")
+        if channel_id is not None:
+            if channel_id not in self.settings.archive_channel_ids:
+                raise LookupError("channel is not in the archive allowlist")
+            scope_ids = [channel_id]
+        else:
+            scope_ids = list(self.settings.archive_channel_ids)
+
+        results: list[dict[str, Any]] = []
+        total_checked = 0
+        total_missing = 0
+        total_marked = 0
+
+        for scope_id in scope_ids:
+            by_channel = await self.archive.active_messages_for_scope(scope_id)
+            scope_checked = 0
+            scope_missing = 0
+            scope_marked = 0
+            deleted_ids: list[str] = []
+            errors: list[str] = []
+
+            for target_id, archived_ids in by_channel.items():
+                if not archived_ids:
+                    continue
+                min_id = archived_ids[0]
+                scope_checked += len(archived_ids)
+                live_ids: set[int] = set()
+                before: int | None = None
+                target_missing_entirely = False
+                fetch_failed = False
+
+                while True:
+                    try:
+                        raw_rows = await self.http.logs_from(target_id, limit=100, before=before)
+                    except discord.NotFound:
+                        target_missing_entirely = True
+                        break
+                    except (discord.Forbidden, discord.HTTPException) as exc:
+                        errors.append(f"channel {target_id}: {exc}")
+                        fetch_failed = True
+                        break
+                    if not raw_rows:
+                        break
+                    for row in raw_rows:
+                        live_ids.add(int(row["id"]))
+                    oldest_in_page = int(raw_rows[-1]["id"])
+                    if len(raw_rows) < 100 or oldest_in_page <= min_id:
+                        break
+                    before = oldest_in_page
+
+                if fetch_failed:
+                    continue
+
+                missing = (
+                    archived_ids
+                    if target_missing_entirely
+                    else [mid for mid in archived_ids if mid not in live_ids]
+                )
+                scope_missing += len(missing)
+                now = datetime.now(UTC)
+                for mid in missing:
+                    deleted_ids.append(str(mid))
+                    if not dry_run:
+                        await self._archive_record(
+                            ArchiveEvent(
+                                event_type="message_deleted",
+                                channel_id=target_id,
+                                scope_channel_id=scope_id,
+                                message_id=mid,
+                                occurred_at=now,
+                                payload={"reconciled": True},
+                                raw={},
+                                dedupe_key=f"delete:{mid}",
+                            )
+                        )
+                        scope_marked += 1
+
+            total_checked += scope_checked
+            total_missing += scope_missing
+            total_marked += scope_marked
+            results.append(
+                {
+                    "channel_id": str(scope_id),
+                    "checked": scope_checked,
+                    "missing": scope_missing,
+                    "marked_deleted": scope_marked,
+                    "deleted_message_ids": deleted_ids,
+                    "errors": errors,
+                }
+            )
+
+        return {
+            "dry_run": dry_run,
+            "channels": results,
+            "total_checked": total_checked,
+            "total_missing": total_missing,
+            "total_marked_deleted": total_marked,
+        }
+
     async def _backfill_reactions(
         self,
         message: discord.Message,
@@ -669,7 +853,7 @@ class HubBot(discord.Client):
         await self._route_message_edit(after, before_text=before.content)
 
     async def on_raw_message_delete(self, event: discord.RawMessageDeleteEvent) -> None:
-        if event.guild_id != self.settings.discord_guild_id:
+        if event.guild_id is not None and event.guild_id != self.settings.discord_guild_id:
             return
         channel_id = await self._archive_root_channel(event.channel_id)
         if channel_id is None:
@@ -686,6 +870,28 @@ class HubBot(discord.Client):
                 dedupe_key=f"delete:{event.message_id}",
             )
         )
+
+    async def on_raw_bulk_message_delete(self, event: discord.RawBulkMessageDeleteEvent) -> None:
+        if event.guild_id is not None and event.guild_id != self.settings.discord_guild_id:
+            return
+        channel_id = await self._archive_root_channel(event.channel_id)
+        if channel_id is None:
+            return
+        now = datetime.now(UTC)
+        for message_id in sorted(event.message_ids):
+            raw = self._archive_raw.pop(("delete", str(message_id)), {})
+            await self._archive_record(
+                ArchiveEvent(
+                    event_type="message_deleted",
+                    channel_id=event.channel_id,
+                    scope_channel_id=channel_id,
+                    message_id=message_id,
+                    occurred_at=now,
+                    payload={"bulk": True},
+                    raw=raw,
+                    dedupe_key=f"delete:{message_id}",
+                )
+            )
 
     async def on_raw_message_edit(self, event: discord.RawMessageUpdateEvent) -> None:
         """Fires for every edit. When the original was cached,

@@ -36,6 +36,214 @@ def _json(value: Any) -> Any:
     return json.loads(json.dumps(value, default=str))
 
 
+_DISCORD_MESSAGE_TYPES: dict[int, str] = {
+    0: "default",
+    1: "recipient_add",
+    2: "recipient_remove",
+    3: "call",
+    4: "channel_name_change",
+    5: "channel_icon_change",
+    6: "channel_pinned_message",
+    7: "user_join",
+    8: "guild_boost",
+    9: "guild_boost_tier_1",
+    10: "guild_boost_tier_2",
+    11: "guild_boost_tier_3",
+    12: "channel_follow_add",
+    14: "guild_discovery_disqualified",
+    15: "guild_discovery_requalified",
+    18: "thread_created",
+    19: "reply",
+    20: "chat_input_command",
+    21: "thread_starter_message",
+    22: "guild_invite_reminder",
+    23: "context_menu_command",
+    24: "auto_moderation_action",
+    25: "role_subscription_purchase",
+    46: "poll_result",
+}
+
+_IS_VOICE_MESSAGE_FLAG = 1 << 13
+
+
+def _message_type_name(raw_type: Any) -> str:
+    if isinstance(raw_type, str) and raw_type:
+        return raw_type
+    if isinstance(raw_type, int):
+        return _DISCORD_MESSAGE_TYPES.get(raw_type, f"type_{raw_type}")
+    return "default"
+
+
+def _sanitize_embed(embed: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in ("type", "title", "description", "url", "timestamp"):
+        if embed.get(key) is not None:
+            out[key] = embed[key]
+    author = embed.get("author")
+    if isinstance(author, dict) and (author.get("name") or author.get("url")):
+        out["author"] = {
+            k: author[k] for k in ("name", "url") if author.get(k) is not None
+        }
+    footer = embed.get("footer")
+    if isinstance(footer, dict) and footer.get("text"):
+        out["footer"] = {"text": footer["text"]}
+    fields = embed.get("fields")
+    if isinstance(fields, list) and fields:
+        out["fields"] = [
+            {
+                "name": f.get("name", ""),
+                "value": f.get("value", ""),
+                "inline": bool(f.get("inline", False)),
+            }
+            for f in fields
+            if isinstance(f, dict)
+        ]
+    if isinstance(embed.get("image"), dict):
+        out["has_image"] = True
+    if isinstance(embed.get("thumbnail"), dict):
+        out["has_thumbnail"] = True
+    if isinstance(embed.get("video"), dict):
+        out["has_video"] = True
+    return out
+
+
+def _sanitize_stickers(raw_obj: dict[str, Any]) -> list[dict[str, Any]]:
+    items = raw_obj.get("sticker_items") or raw_obj.get("stickers") or []
+    result: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        entry: dict[str, Any] = {
+            "id": str(item["id"]) if item.get("id") is not None else None,
+            "name": item.get("name"),
+        }
+        if item.get("format_type") is not None:
+            entry["format_type"] = item["format_type"]
+        result.append(entry)
+    return result
+
+
+def _sanitize_snapshot_attachment(att: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": str(att["id"]) if att.get("id") is not None else None,
+        "filename": att.get("filename"),
+        "content_type": att.get("content_type"),
+        "size": att.get("size"),
+    }
+    for key in ("description", "width", "height", "duration_secs", "title"):
+        if att.get(key) is not None:
+            out[key] = att[key]
+    if att.get("waveform") is not None or att.get("duration_secs") is not None:
+        out["is_voice_message"] = True
+    return out
+
+
+def _enrich_attachments(
+    attachments: list[dict[str, Any]], raw: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    raw_by_id: dict[str, dict[str, Any]] = {}
+    if isinstance(raw, dict):
+        for att in raw.get("attachments") or []:
+            if isinstance(att, dict) and att.get("id") is not None:
+                raw_by_id[str(att["id"])] = att
+    enriched: list[dict[str, Any]] = []
+    for att in attachments or []:
+        item = dict(att)
+        raw_att = raw_by_id.get(str(item.get("id", "")))
+        if raw_att:
+            for key in ("description", "width", "height", "duration_secs", "title"):
+                if key not in item and raw_att.get(key) is not None:
+                    item[key] = raw_att[key]
+            if "is_voice_message" not in item and (
+                raw_att.get("waveform") is not None or raw_att.get("duration_secs") is not None
+            ):
+                item["is_voice_message"] = True
+        enriched.append(item)
+    return enriched
+
+
+def _extract_message_metadata(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Project sanitized, Discord-agnostic structured metadata from stored raw JSON."""
+    raw = raw if isinstance(raw, dict) else {}
+    flags = raw.get("flags") or 0
+    is_voice = bool(isinstance(flags, int) and (flags & _IS_VOICE_MESSAGE_FLAG))
+
+    embeds = [
+        _sanitize_embed(e)
+        for e in (raw.get("embeds") or [])
+        if isinstance(e, dict)
+    ]
+    stickers = _sanitize_stickers(raw)
+
+    forwarded: list[dict[str, Any]] = []
+    for snap in raw.get("message_snapshots") or []:
+        if not isinstance(snap, dict):
+            continue
+        msg = snap.get("message") if isinstance(snap.get("message"), dict) else snap
+        snap_flags = msg.get("flags") or 0
+        forwarded.append(
+            {
+                "text": msg.get("content", ""),
+                "timestamp": msg.get("timestamp"),
+                "message_type": _message_type_name(msg.get("type")),
+                "is_voice_message": bool(
+                    isinstance(snap_flags, int) and (snap_flags & _IS_VOICE_MESSAGE_FLAG)
+                ),
+                "attachments": [
+                    _sanitize_snapshot_attachment(a)
+                    for a in (msg.get("attachments") or [])
+                    if isinstance(a, dict)
+                ],
+                "embeds": [
+                    _sanitize_embed(e)
+                    for e in (msg.get("embeds") or [])
+                    if isinstance(e, dict)
+                ],
+                "stickers": _sanitize_stickers(msg),
+            }
+        )
+
+    poll_out: dict[str, Any] | None = None
+    raw_poll = raw.get("poll")
+    if isinstance(raw_poll, dict):
+        question = raw_poll.get("question")
+        poll_out = {
+            "question": question.get("text") if isinstance(question, dict) else question,
+            "answers": [
+                {
+                    "id": a.get("answer_id"),
+                    "text": (a.get("poll_media") or {}).get("text")
+                    if isinstance(a.get("poll_media"), dict)
+                    else None,
+                }
+                for a in (raw_poll.get("answers") or [])
+                if isinstance(a, dict)
+            ],
+            "expiry": raw_poll.get("expiry"),
+            "allow_multiselect": bool(raw_poll.get("allow_multiselect", False)),
+        }
+
+    ref_out: dict[str, Any] | None = None
+    raw_ref = raw.get("message_reference")
+    if isinstance(raw_ref, dict):
+        ref_type = "forward" if raw_ref.get("type") == 1 else "reply"
+        ref_out = {
+            "type": ref_type,
+            "message_id": str(raw_ref["message_id"]) if raw_ref.get("message_id") else None,
+            "channel_id": str(raw_ref["channel_id"]) if raw_ref.get("channel_id") else None,
+        }
+
+    return {
+        "message_type": _message_type_name(raw.get("type")),
+        "is_voice_message": is_voice,
+        "embeds": embeds,
+        "stickers": stickers,
+        "forwarded_messages": forwarded,
+        "poll": poll_out,
+        "reference": ref_out,
+    }
+
+
 class MemoryArchiveStore:
     """Deterministic local/test store. Production selects PostgresArchiveStore."""
 
@@ -68,6 +276,7 @@ class MemoryArchiveStore:
             "text": content,
             "created_at": created_at,
             "edited_at": edited_at,
+            "deleted_at": None,
             "raw": _json(raw),
             "private": old.get("private", False),
             "deleted": False,
@@ -111,7 +320,20 @@ class MemoryArchiveStore:
             message["private"] = any(locks.values())
         if message is not None and event.event_type == "message_deleted":
             message["deleted"] = True
+            message["deleted_at"] = event.occurred_at
         return event_id
+
+    async def active_messages_for_scope(self, scope_channel_id: int) -> dict[int, list[int]]:
+        scope = str(scope_channel_id)
+        by_channel: dict[int, list[int]] = {}
+        for m in self._messages.values():
+            if m.get("deleted") or m.get("deleted_at") is not None:
+                continue
+            if m["channel_id"] == scope or m.get("parent_channel_id") == scope:
+                by_channel.setdefault(int(m["channel_id"]), []).append(int(m["id"]))
+        for ids in by_channel.values():
+            ids.sort()
+        return by_channel
 
     async def messages(
         self, channel_ids: list[int], *, limit: int = 50, before: int | None = None
@@ -120,7 +342,7 @@ class MemoryArchiveStore:
         rows = [
             m
             for m in self._messages.values()
-            if m["channel_id"] in wanted
+            if (m["channel_id"] in wanted or m.get("parent_channel_id") in wanted)
             and not m["private"]
             and (before is None or int(m["id"]) < before)
         ]
@@ -171,7 +393,12 @@ class MemoryArchiveStore:
 
 
 def _public_message(message: dict[str, Any]) -> dict[str, Any]:
-    return {k: _json(v) for k, v in message.items() if k not in {"raw", "private"}}
+    raw = message.get("raw")
+    public = {k: _json(v) for k, v in message.items() if k not in {"raw", "private"}}
+    public["deleted"] = bool(message.get("deleted") or message.get("deleted_at") is not None)
+    public["attachments"] = _enrich_attachments(public.get("attachments") or [], raw)
+    public.update(_extract_message_metadata(raw))
+    return public
 
 
 class PostgresArchiveStore:
@@ -262,6 +489,26 @@ class PostgresArchiveStore:
 
         return await asyncio.to_thread(write)
 
+    async def active_messages_for_scope(self, scope_channel_id: int) -> dict[int, list[int]]:
+        def read() -> dict[int, list[int]]:
+            with self._connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """SELECT channel_id, message_id
+                     FROM archive_messages
+                     WHERE (channel_id = %s OR parent_channel_id = %s)
+                       AND deleted_at IS NULL
+                     ORDER BY channel_id, message_id ASC""",
+                    (scope_channel_id, scope_channel_id),
+                )
+                by_channel: dict[int, list[int]] = {}
+                for row in cur.fetchall():
+                    by_channel.setdefault(int(row["channel_id"]), []).append(
+                        int(row["message_id"])
+                    )
+                return by_channel
+
+        return await asyncio.to_thread(read)
+
     async def messages(
         self, channel_ids: list[int], *, limit: int = 50, before: int | None = None
     ) -> dict[str, Any]:
@@ -272,14 +519,16 @@ class PostgresArchiveStore:
             with self._connect() as conn, conn.cursor() as cur:
                 cur.execute(
                     """SELECT message_id AS id, channel_id, parent_channel_id, author,
-                     content AS text, created_at, edited_at, deleted_at, attachments
-                     FROM archive_messages WHERE channel_id = ANY(%s) AND NOT private
-                     AND (%s::bigint IS NULL OR message_id < %s)
+                     content AS text, created_at, edited_at, deleted_at, attachments, raw
+                     FROM archive_messages
+                     WHERE (channel_id = ANY(%s) OR parent_channel_id = ANY(%s))
+                       AND NOT private
+                       AND (%s::bigint IS NULL OR message_id < %s)
                      ORDER BY message_id DESC LIMIT %s""",
-                    (channel_ids, before, before, limit + 1),
+                    (channel_ids, channel_ids, before, before, limit + 1),
                 )
                 rows = cur.fetchall()
-                items = [_string_ids(row) for row in rows[:limit]]
+                items = [_public_message(_string_ids(row)) for row in rows[:limit]]
                 return {
                     "items": items,
                     "next_before": int(items[-1]["id"]) if len(rows) > limit else None,
