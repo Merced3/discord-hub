@@ -5,6 +5,36 @@ that is the *single* Discord connection for all of the owner's projects.
 Other projects (socratic-partner, the teaching agent, etc.) contain **no**
 Discord code — they talk to this hub over a local HTTP API.
 
+## Living documentation & session logs (always do this)
+
+Documentation is built *as the project evolves*, not as an afterthought.
+
+1. **Know your destination doc:** While working, if you know which Markdown file
+   should record your work (e.g., an active file in `docs/session-prompts/`),
+   keep it updated as you go.
+2. **If you don't know where to log, ask:** If no destination MD file is clear,
+   ask the user where to record updates. If the user says "none", skip logging.
+3. **Never edit the original prompt:** In `docs/session-prompts/*.md`, the
+   session title and prompt form the top half of the file and are preserved
+   verbatim for auditability. Only write in the updates section below it.
+   Use `docs/session-prompts/_template.md` when creating a new session prompt.
+   When a dedicated session actually begins executing a prompt, that session is
+   responsible for filling in the current date (`YYYY-MM-DD`) in `**Date:**`
+   and updating `**Status:**`.
+4. **Update `docs/roadmap.md` when capabilities ship:** When a planned item or
+   idea is implemented and verified, check it off in `docs/roadmap.md` and link
+   to the session prompt(s) that built it.
+5. **Record durable architectural decisions in `docs/decisions/`:** When a
+   contract-level trade-off or architectural fork warrants a permanent record,
+   add a numbered ADR (`NNNN-<slug>.md`) in `docs/decisions/`.
+6. **Write the *why*, not just the *what*:** Assume the reader does not have
+   this session's context. Record:
+   - current status and what changed;
+   - discoveries, forks in the road, and decisions made;
+   - **intentional weirdness** — anything that looks unusual on purpose, and
+     *why* it's that way, so future sessions or readers don't mistake it for a
+     bug and "fix" it.
+
 ## Non-negotiable design principles
 
 1. **The hub knows Discord, not conversations.** Routing messages is in
@@ -66,14 +96,18 @@ channel discovery, claim/check/release, protected owner snapshots, and explicit
 restore. The hub still owns only Discord transport and the registration API;
 consumer configuration and lab lifecycle stay outside the hub.
 
-## Repository boundaries
+## Safety & repository boundaries
 
-Only edit discord-hub in this session. The sibling socratic-partner and
-teaching-agent repositories are read-only requirements sources, including
-`docs/integrations/`. Record fulfillment/handoff notes here, not there.
-Do not start live bots or mutate server state as part of automated tests.
+- Never read or print `.env`, and never commit secrets, tokens, or private
+  runtime data.
+- Only edit `discord-hub` in this session. Sibling repos (`personal-context`,
+  `socratic-partner`, `teaching-agent`, etc.) are read-only requirements
+  sources, including `docs/integrations/`. Record fulfillment/handoff notes
+  here, not there.
+- Do not start live bots or mutate server state as part of automated tests.
 
 ## When picking up a new task
 
 Read `README.md` first (the thesis), then `docs/roadmap.md` (current
-state), then the module you're changing.
+state), any active doc in `docs/session-prompts/`, and then the module
+you're changing.
