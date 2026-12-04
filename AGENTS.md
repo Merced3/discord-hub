@@ -76,6 +76,8 @@ Documentation is built *as the project evolves*, not as an afterthought.
 - `scripts/check_permissions.py` — reports granted/missing bot permissions
   per roadmap feature; run after any Developer Portal change
 - `scripts/show_structure.py` — prints the server tree with channel IDs
+- `scripts/read_channel.py` — reads recent messages (and optional text
+  attachments) from any channel, thread, or forum post via Discord REST API
 - `docs/architecture.md` — how it works, concept-first
 - `docs/api.md` — the HTTP contract for consuming projects
 - `docs/roadmap.md` — what exists vs. what's planned
